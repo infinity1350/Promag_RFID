@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 import threading
 import re
+import sys
 
 # ----------------------SERIAL PARAMETERS--------------------
 PORT = "/dev/ttyUSB0"
@@ -33,6 +34,18 @@ class TagEvent:
     t: float    
     
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+
+def _explain(e) -> str:
+    s = str(e).lower()  
+    if "does not exist was specified" in s:
+        return "port listed but unusable (adapter unplugged or bad driver)"
+    if "[errno 2]" in s or "filenotfound" in s or "cannot find the file" in s:
+        return "port not found (wrong name, or adapter not plugged in)"
+    if "exclusively lock" in s or "[errno 11]" in s or "[errno 16]" in s:
+        return "port busy (another program or reader has it open)"
+    if "[errno 13]" in s or "permission" in s or "access is denied" in s:
+        return "access denied (port in use by another program; on Linux add user to 'dialout')"
+    return "unknown open error"
 
 
 def hex_to_decimal(data: str, cfg: RFIDConfig):
@@ -66,6 +79,7 @@ class RFIDReader:
         self._reconnects = 0
         self._last_error = None
         self._ever_connected = False
+        self._life_lock = threading.Lock()
         
     def close(self):
         if self._ser is not None:
@@ -80,34 +94,53 @@ class RFIDReader:
         first = not self._ever_connected
         print(f"[INFO] Connecting to RFID sensor on {self.port}..." if first
             else f"[INFO] Reconnecting to RFID sensor on {self.port}...")
+        ser = None
         try:
-            self._ser = serial.Serial(
+            kw = {} if sys.platform == "win32" else {"exclusive": True}
+            ser = serial.Serial(
                 port=self.port, baudrate=self.cfg.baud,
                 bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE, timeout=self.cfg.timeout_s,
+                stopbits=serial.STOPBITS_ONE, timeout=self.cfg.timeout_s, **kw,
             )
-            self._ser.reset_input_buffer()
+            
+            ser.reset_input_buffer()
         except (serial.SerialException, OSError, ValueError) as e:
+            if ser is not None:                       # opened but failed afterwards: don't leak it
+                try:
+                       ser.close()
+                except (serial.SerialException, OSError):
+                    pass
             self._ser = None
-            msg = f"open {self.port}: {e}"
+            msg = f"open {self.port}: {_explain(e)} [{e}]"
             with self._lock:
                 changed = (msg != self._last_error)
                 self._state = "FAULT"
                 self._last_error = msg
-            if changed:                                  
+            if changed:
                 print(f"[ERROR] RFID sensor: {msg}")
             return False
 
+        self._ser = ser                               # only now is it "the" port
         if not first:
-            self._reconnects += 1                        
+            self._reconnects += 1
         self._ever_connected = True
         with self._lock:
             self._state = "OPEN"
             self._last_error = None
         print("[INFO] RFID sensor connected")
         return True
-        
     
+    def _run(self):
+        try:
+            self._serial_reader_loop()
+        except BaseException as e:
+            print(f"[FATAL] RFID thread died: {e!r}")
+            with self._lock:
+                self._state = "DEAD"
+    
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+        
     def _handle_frame(self, raw: bytes):
         text = raw.decode("ascii", errors="ignore").strip()
         res = hex_to_decimal(text, self.cfg)
@@ -182,18 +215,38 @@ class RFIDReader:
                 self._state = "STOPPED"
                                         
     def start(self):
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        with self._lock:
-            self._state = "RUNNING"
-        self._thread = threading.Thread(target=self._serial_reader_loop,name="RFID_reader", daemon=True)
-        self._thread.start()
+        with self._life_lock:
+            t = self._thread
+            if t is not None and t.is_alive():
+                if self._stop.is_set():
+                    return
+                t.join(timeout=2.0)
+                if t.is_alive():
+                    print("[RFID][ERROR] RFID thread is already running cannot start another instance")
+                    return
+            self._stop.clear()
+            with self._lock:
+                self._state = "RUNNING"
+            self._thread = threading.Thread(target=self._run,name="RFID_reader", daemon=True)
+            self._thread.start()
     
     def stop(self):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
+        with self._life_lock:
+            self._stop.set()
+            t = self._thread
+        if t is not None:
+            t.join(timeout=2.0)
+            if t.is_alive():
+                print("[WARN] RFID thread did not stop in time")
+                return                              # it still owns the port; its finally will close it
+        self.close()                                # no thread, or it's dead: safe to close here
+        with self._lock:
+            self._state = "STOPPED"
+    
+    @property
+    def state(self):
+        with self._lock:
+            return self._state
                 
 rfid = RFIDReader(port=PORT)
 
@@ -201,6 +254,9 @@ def RFIDHandler():
     rfid.start() 
     
 def RFID_POST() -> bool:
+    if rfid.is_alive():
+        rfid._state = "RUNNING"
+        return rfid.state
     return rfid.open()
 
 def RFID_get_last_tag():
@@ -221,6 +277,3 @@ def RFID_get_tag_age():
     """Seconds since the last tag was read, or None if none yet."""
     ev = rfid.get_last_tag()
     return None if ev is None else time.monotonic() - ev.t
-
-
-

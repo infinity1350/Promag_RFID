@@ -2,7 +2,7 @@
 """Promag GP30 RFID reader - desktop UI (Windows, Linux, macOS).
 
 Install:  pip install pyserial        (Tkinter comes with the python.org installer)
-Run:      python gp30_gui.py
+Run:      python rfid_tag_reader.py
 
 Frame from the reader: STX(0x02) + 10 hex chars + CR LF + ETX(0x03), 9600 8N1.
 The big number is the low 32 bits of the tag (last 8 hex characters) in decimal.
@@ -24,10 +24,88 @@ DATA_LEN = 10                       # 10 hex characters: 1 byte + 32-bit ID
 MAX_FRAME = DATA_LEN + 4            # data + CR/LF slack
 HISTORY_MAX = 200
 PORT_SCAN_MS = 1500                 # how often the port list is refreshed
-POLL_MS = 40                        # how often the UI checks for new tags
+POLL_MS = 40                        # how often the UI checks for new tag 
 HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
-GREEN, RED, GREY = "#0a7d2c", "#b00020", "#666666"
+GREEN, RED, AMBER, GREY = "#0a7d2c", "#b00020", "#b26a00", "#666666"
+
+LOGO_PNG_B64 = (
+    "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"
+)
 
 
 def parse_tag(text):
@@ -48,12 +126,15 @@ class FrameReader(threading.Thread):
     """Owns reading from the open port; posts events to a queue.
 
     Events: ("tag", hex, low32, full40, t) | ("bad", text) | ("error", message)
+    rx_bytes counts every byte received, valid or not (used by POST to tell
+    "silence" from "garbage").
     """
 
     def __init__(self, ser, events):
         super().__init__(name="gp30-reader", daemon=True)
         self.ser = ser
         self.events = events
+        self.rx_bytes = 0
         self._halt = threading.Event()      # not "_stop": Thread uses that name
 
     def stop(self):
@@ -64,7 +145,9 @@ class FrameReader(threading.Thread):
         in_frame = False
         try:
             while not self._halt.is_set():
-                for b in self.ser.read(64):         # waits up to the port timeout
+                data = self.ser.read(64)            # waits up to the port timeout
+                self.rx_bytes += len(data)
+                for b in data:
                     if b == STX:
                         buf.clear()
                         in_frame = True
@@ -91,10 +174,11 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("GP30 RFID Reader")
-        root.minsize(580, 600)
+        root.minsize(600, 700)
 
         self.ser = None
         self.reader = None
+        self.device = None                  # port name while connected
         self.events = queue.Queue()
         self.count = 0
         self.bad = 0
@@ -123,6 +207,23 @@ class App:
         style.configure("Val.TLabel", font=("Consolas", 11))
         style.configure("Treeview", rowheight=22)
 
+        # header with logo
+        header = tk.Frame(self.root, bg="white")
+        header.pack(fill="x")
+        try:
+            self.logo_img = tk.PhotoImage(data=LOGO_PNG_B64)    # keep a reference
+            tk.Label(header, image=self.logo_img, bg="white").pack(
+                side="left", padx=(14, 12), pady=8)
+        except tk.TclError:
+            pass                                                # app works without it
+        titles = tk.Frame(header, bg="white")
+        titles.pack(side="left")
+        tk.Label(titles, text="RFID Tag Reader", font=("Segoe UI", 16, "bold"),
+                 bg="white", fg="#222222").pack(anchor="w")
+        tk.Label(titles, text="Promag GP30  -  serial ASCII", font=("Segoe UI", 10),
+                 bg="white", fg=GREY).pack(anchor="w")
+        tk.Frame(self.root, height=1, bg="#d0d0d0").pack(fill="x")
+
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
@@ -143,13 +244,14 @@ class App:
         ttk.Label(conn, text=f"{BAUD} baud, 8N1", style="Cap.TLabel").grid(
             row=0, column=3, padx=(10, 0))
 
+
         # last tag
         card = ttk.LabelFrame(outer, text="Last tag", padding=12)
         card.grid(row=1, column=0, sticky="ew", pady=10)
         card.columnconfigure(0, weight=1)
         ttk.Label(card, text="Low 32-bit ID (decimal)", style="Cap.TLabel").grid(
             row=0, column=0, sticky="w")
-        self.value_var = tk.StringVar(value="—")
+        self.value_var = tk.StringVar(value="--------")
         self.value_lbl = ttk.Label(card, textvariable=self.value_var, style="Big.TLabel")
         self.value_lbl.grid(row=1, column=0, sticky="w")
 
@@ -215,6 +317,7 @@ class App:
             state="normal" if (connected or self.selected_device()) else "disabled")
         self.port_box.configure(state="disabled" if connected else "readonly")
 
+
     # ------------------------------------------------------------- ports
     def selected_device(self):
         label = self.port_var.get()
@@ -269,11 +372,12 @@ class App:
             self._idle_status()
             return
         self.ser = ser
+        self.device = dev
         self.events = queue.Queue()
         self.reader = FrameReader(ser, self.events)
         self.reader.start()
-        self.set_status(f"Connected to {dev} @ {BAUD} baud - present a tag", GREEN)
-        self._update_buttons()
+        self.set_status(f"Connected to {dev} @ {BAUD} baud", GREEN)
+        self._update_buttons()              # opening a port proves little: verify it
 
     def disconnect(self, note=""):
         reader, ser = self.reader, self.ser
@@ -286,6 +390,7 @@ class App:
                 ser.close()
             except (serial.SerialException, OSError):
                 pass
+        self.device = None
         self._note = note
         self._update_buttons()
         self._idle_status()
@@ -340,7 +445,7 @@ class App:
     def clear(self):
         self.count = self.bad = 0
         self.last_value = None
-        self.value_var.set("—")
+        self.value_var.set("--------")
         self.hex_var.set("—")
         self.full_var.set("—")
         self.time_var.set("—")
