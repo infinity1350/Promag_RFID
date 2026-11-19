@@ -18,7 +18,9 @@ What it does
 
 Card rules (enforced while scanning and again before export)
   - no two nodes may use the same card
-  - a card can never be both a station code and a stop code
+  - within a node, the station code and the stop code of ONE direction must be different cards
+    (the same card may be reused for the opposite direction: the reverse trip meets the same
+    cards in the opposite order)
 
 Card value = low 32 bits of the tag (last 8 hex characters) in decimal, same as the workflow files.
 Reader frame: STX(0x02) + 10 hex chars + CR LF + ETX(0x03), 9600 8N1.
@@ -177,6 +179,11 @@ def role(field):
     return field.split("_", 1)[1]
 
 
+def direction_of(field):
+    """'fwd_station' -> 'fwd', 'rev_stop' -> 'rev'."""
+    return field.split("_", 1)[0]
+
+
 def parse_tag(text):
     """Return (hex, low32, full40) or None if the data is malformed."""
     text = text.strip()
@@ -253,15 +260,16 @@ class StationMap:
 
     def clash(self, slot, code):
         """Why `code` may not go into `slot` (None if it may). Rules:
-        no card on two different nodes; no card as both a station and a stop code."""
+        no card on two different nodes; within a node the station and stop code of the SAME
+        direction must differ. Reusing a card for the opposite direction is allowed."""
         for other in self.slots():
             if other == slot or self.get(other) != code:
                 continue
             if other[0] != slot[0]:
                 return f"This card is already used by {self.describe(other)}."
-            if role(other[1]) != role(slot[1]):
-                return (f"This card is already this node's {FIELD_LABEL[other[1]].lower()}; "
-                        f"a station code and a stop code cannot be the same card.")
+            if direction_of(other[1]) == direction_of(slot[1]):
+                return (f"This card is already this node's {FIELD_LABEL[other[1]].lower()}; the "
+                        f"station code and the stop code of one direction cannot be the same card.")
         return None
 
     def conflicts(self):
@@ -274,8 +282,9 @@ class StationMap:
                     continue
                 if a[0] != b[0]:
                     out.append((a, b, va, "two different nodes use the same card"))
-                elif role(a[1]) != role(b[1]):
-                    out.append((a, b, va, "a station code and a stop code are the same card"))
+                elif direction_of(a[1]) == direction_of(b[1]):
+                    out.append((a, b, va, "the station code and the stop code of one direction "
+                                          "are the same card"))
         return out
 
     def conflict_slots(self):
@@ -684,8 +693,9 @@ class MapTab(tk.Frame):
         tk.Label(src, bg=CARD, fg=MUTED, font=FONT_S, justify="left", anchor="w", wraplength=1100,
                  text="Forward and Reverse codes are scanned separately. A workflow command going "
                       "“forward” gets the Forward pair; “reverse” or “backward” gets the Reverse pair. "
-                      "Every card can be used once: two nodes can never share a card, and a station "
-                      "code can never be the same card as a stop code.").pack(fill="x", pady=(10, 0))
+                      "A card can belong to one node only. Within a node the same card may be reused "
+                      "for the opposite direction, but a direction's station and stop codes must be "
+                      "different cards.").pack(fill="x", pady=(10, 0))
 
         # --- node grid card
         _, ginner = card(self, grid=dict(row=1, column=0, sticky="nsew", padx=(0, 12)))
