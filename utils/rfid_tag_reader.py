@@ -5,25 +5,23 @@ Install:  pip install pyserial        (Tkinter comes with the python.org install
 Run:      python station_tool.py
 
 What it does
-  1. Station Map tab   - open a map file; every node gets FOUR boxes:
-                         Forward station / Forward stop / Reverse station / Reverse stop.
+  1. Station Map tab   - open a map file; every node gets THREE boxes (3-tag solution):
+                         Station code / Forward stop / Reverse stop.
                          Click a box, press Scan, present the card. Save the result as a
                          station map (JSON) and reopen / edit it later.
   2. Workflow Generator - open a workflow file; every command that carries stationCode /
                          stopCode gets the codes of its destination node:
-                             direction "forward"             -> Forward station / stop
-                             direction "reverse"/"backward"  -> Reverse station / stop
+                             stationCode = the node's Station code (same for both directions)
+                             stopCode    = Forward stop  if direction is "forward"
+                                           Reverse stop  if direction is "reverse"/"backward"
                          The updated workflow is saved as a NEW file.
   3. Tag Reader tab    - live view of every card the reader sees.
 
-Card rules (enforced while scanning and again before export)
-  - no two nodes may use the same card
-  - within a node, the station code and the stop code of ONE direction must be different cards
-    (the same card may be reused for the opposite direction: the reverse trip meets the same
-    cards in the opposite order)
+Card rule (enforced while scanning and again before export)
+  - every card can be used once: no card on two nodes, and the three codes of a node differ
 
 Card value = low 32 bits of the tag (last 8 hex characters) in decimal, same as the workflow files.
-Reader frame: STX(0x02) + 10 hex chars + CR LF + ETX(0x03), 9600 8N1.
+Readers (pick in the header): Promag GP30 = STX + 10 hex + CR LF + ETX ; EM-18 = 10 hex + 2 hex XOR checksum. Both 9600 8N1.
 """
 import copy
 import json
@@ -41,10 +39,18 @@ import serial
 from serial.tools import list_ports
 
 # ------------------------------------------------------------------ reader constants
-BAUD = 9600
 STX, ETX = 0x02, 0x03
 DATA_LEN = 10                       # 10 hex characters: 1 byte + 32-bit ID
 MAX_FRAME = DATA_LEN + 4            # data + CR/LF slack
+EM18_FRAME = DATA_LEN + 2           # EM-18: 10 data chars + 2 checksum chars, no delimiters
+EM18_GAP = 0.1                      # silence (s) that marks a frame boundary on the EM-18
+
+# Selectable readers. "framing": "stx" = STX + data + CR LF + ETX ; "plain12" = 12 chars, XOR checksum
+DEVICES = {
+    "Promag GP30": dict(baud=9600, framing="stx", note="RS232 level, 12 V"),
+    "EM-18":       dict(baud=9600, framing="plain12", note="TTL 5 V level, 5 V"),
+}
+DEFAULT_DEVICE = "Promag GP30"
 HISTORY_MAX = 200
 PORT_SCAN_MS = 1500                 # how often the port list is refreshed
 POLL_MS = 40                        # how often the UI checks for new tags
@@ -80,15 +86,13 @@ FONT_MONO = ("Consolas", 12, "bold")
 FONT_BIG = ("Consolas", 30, "bold")
 
 # ------------------------------------------------------------------ station map fields
-FIELDS = ("fwd_station", "fwd_stop", "rev_station", "rev_stop")
-FIELD_LABEL = {"fwd_station": "Forward station code", "fwd_stop": "Forward stop code",
-               "rev_station": "Reverse station code", "rev_stop": "Reverse stop code"}
-FIELD_HEAD = {"fwd_station": "FORWARD STATION", "fwd_stop": "FORWARD STOP",
-              "rev_station": "REVERSE STATION", "rev_stop": "REVERSE STOP"}
-JSON_KEY = {"fwd_station": "forwardStationCode", "fwd_stop": "forwardStopCode",
-            "rev_station": "reverseStationCode", "rev_stop": "reverseStopCode"}
+FIELDS = ("station", "fwd_stop", "rev_stop")
+FIELD_LABEL = {"station": "Station code", "fwd_stop": "Forward stop code",
+               "rev_stop": "Reverse stop code"}
+FIELD_HEAD = {"station": "STATION CODE", "fwd_stop": "FORWARD STOP", "rev_stop": "REVERSE STOP"}
+JSON_KEY = {"station": "stationCode", "fwd_stop": "forwardStopCode", "rev_stop": "reverseStopCode"}
 FORWARD_WORDS = ("forward",)
-REVERSE_WORDS = ("reverse", "backward")     # both use the Reverse pair
+REVERSE_WORDS = ("reverse", "backward")     # both use the Reverse stop
 
 LOGO_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAGQAAAA8CAIAAAAfXYiZAAATDUlEQVR42u1beXSV1bXfZ/jGm9x7c3PvzUhCyIQK"
@@ -169,19 +173,10 @@ LOGO_PNG_B64 = (
 )
 
 
+
 # ====================================================================== LOGIC (no UI here)
 class MapFileError(Exception):
     """A file could not be used; the message is shown to the user as is."""
-
-
-def role(field):
-    """'fwd_station' -> 'station', 'rev_stop' -> 'stop'."""
-    return field.split("_", 1)[1]
-
-
-def direction_of(field):
-    """'fwd_station' -> 'fwd', 'rev_stop' -> 'rev'."""
-    return field.split("_", 1)[0]
 
 
 def parse_tag(text):
@@ -190,6 +185,20 @@ def parse_tag(text):
     if len(text) != DATA_LEN or not set(text) <= HEX_CHARS:
         return None
     return text.upper(), int(text[-8:], 16), int(text, 16)
+
+
+def parse_em18(text):
+    """EM-18 frame: 10 hex data chars + 2 hex checksum (XOR of the 5 data bytes).
+    Return (hex, low32, full40) or None if malformed / checksum wrong."""
+    text = text.strip()
+    if len(text) != EM18_FRAME or not set(text) <= HEX_CHARS:
+        return None
+    x = 0
+    for i in range(0, DATA_LEN, 2):
+        x ^= int(text[i:i + 2], 16)
+    if x != int(text[DATA_LEN:], 16):
+        return None
+    return parse_tag(text[:DATA_LEN])
 
 
 def base_map_name(location_detail):
@@ -229,7 +238,7 @@ def write_json_atomic(path, data):
 
 
 class StationMap:
-    """The buffer: nodes of one map, each with four codes (see FIELDS)."""
+    """The buffer: nodes of one map, each with three codes (see FIELDS)."""
 
     def __init__(self, name, source="", nodes=None):
         self.name = name                        # map name without the -<number> suffix
@@ -259,17 +268,15 @@ class StationMap:
         return len(self.nodes) * len(FIELDS)
 
     def clash(self, slot, code):
-        """Why `code` may not go into `slot` (None if it may). Rules:
-        no card on two different nodes; within a node the station and stop code of the SAME
-        direction must differ. Reusing a card for the opposite direction is allowed."""
+        """Why `code` may not go into `slot` (None if it may). Every card can be used once:
+        not on another node, and not twice within the same node."""
         for other in self.slots():
             if other == slot or self.get(other) != code:
                 continue
             if other[0] != slot[0]:
                 return f"This card is already used by {self.describe(other)}."
-            if direction_of(other[1]) == direction_of(slot[1]):
-                return (f"This card is already this node's {FIELD_LABEL[other[1]].lower()}; the "
-                        f"station code and the stop code of one direction cannot be the same card.")
+            return (f"This card is already this node's {FIELD_LABEL[other[1]].lower()}; the three "
+                    f"codes of a node must be different cards.")
         return None
 
     def conflicts(self):
@@ -280,11 +287,9 @@ class StationMap:
             for b, vb in filled[i + 1:]:
                 if va != vb:
                     continue
-                if a[0] != b[0]:
-                    out.append((a, b, va, "two different nodes use the same card"))
-                elif direction_of(a[1]) == direction_of(b[1]):
-                    out.append((a, b, va, "the station code and the stop code of one direction "
-                                          "are the same card"))
+                why = ("two different nodes use the same card" if a[0] != b[0]
+                       else "two codes of one node are the same card")
+                out.append((a, b, va, why))
         return out
 
     def conflict_slots(self):
@@ -296,7 +301,7 @@ class StationMap:
     def to_json(self):
         return {
             "format": "station-map",
-            "version": 2,
+            "version": 3,
             "mapName": self.name,
             "sourceLocationDetail": self.source,
             "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -306,7 +311,7 @@ class StationMap:
 
     @classmethod
     def from_json(cls, data):
-        if not isinstance(data, dict) or data.get("format") != "station-map" or data.get("version") != 2:
+        if not isinstance(data, dict) or data.get("format") != "station-map" or data.get("version") != 3:
             raise MapFileError("This is not a saved station map file made by this version of the tool. "
                                "(To start a new one, use 'Open map file'.)")
         name = data.get("mapName")
@@ -454,9 +459,9 @@ def build_workflow(data, smap):
                 continue
             direction = str(args.get("direction", "")).strip().lower()
             if direction in FORWARD_WORDS:
-                st_key, sp_key, used = "fwd_station", "fwd_stop", "forward"
+                st_key, sp_key, used = "station", "fwd_stop", "forward"
             elif direction in REVERSE_WORDS:
-                st_key, sp_key, used = "rev_station", "rev_stop", "reverse"
+                st_key, sp_key, used = "station", "rev_stop", "reverse"
             else:
                 rep.errors.append(f"{where}: direction {args.get('direction')!r} must be "
                                   f"'forward', 'reverse' or 'backward'.")
@@ -506,16 +511,51 @@ class FrameReader(threading.Thread):
     Events: ("tag", hex, low32, full40, t) | ("bad", text) | ("error", message)
     """
 
-    def __init__(self, ser, events):
-        super().__init__(name="gp30-reader", daemon=True)
+    def __init__(self, ser, events, framing="stx"):
+        super().__init__(name="rfid-reader", daemon=True)
         self.ser = ser
         self.events = events
+        self.framing = framing
         self._halt = threading.Event()          # not "_stop": Thread uses that name
 
     def stop(self):
         self._halt.set()
 
     def run(self):
+        if self.framing == "plain12":
+            self._run_plain12()
+        else:
+            self._run_stx()
+
+    def _run_plain12(self):
+        """EM-18: 12 ASCII chars (10 data + 2 XOR checksum), no start/end byte.
+        Frames are told apart by the silence between them."""
+        buf = bytearray()
+        last_rx = 0.0
+        try:
+            while not self._halt.is_set():
+                data = self.ser.read(max(1, self.ser.in_waiting))
+                if not data:
+                    continue
+                now = time.monotonic()
+                if buf and now - last_rx > EM18_GAP:
+                    buf.clear()                 # stale partial frame
+                last_rx = now
+                buf.extend(data)
+                while len(buf) >= EM18_FRAME:
+                    text = bytes(buf[:EM18_FRAME]).decode("ascii", errors="replace")
+                    del buf[:EM18_FRAME]
+                    tag = parse_em18(text)
+                    if tag:
+                        self.events.put(("tag", *tag, time.time()))
+                    else:
+                        self.events.put(("bad", text.strip()))
+                        buf.clear()
+        except (serial.SerialException, OSError) as e:
+            if not self._halt.is_set():
+                self.events.put(("error", str(e)))
+
+    def _run_stx(self):
         buf = bytearray()
         in_frame = False
         try:
@@ -657,8 +697,7 @@ def short_path(path, n=60):
 
 
 # ====================================================================== STATION MAP TAB
-COL_W = {"node": 150, "fwd_station": 142, "fwd_stop": 142, "rev_station": 142, "rev_stop": 142,
-         "state": 100}
+COL_W = {"node": 170, "station": 160, "fwd_stop": 160, "rev_stop": 160, "state": 110}
 COLUMNS = ("node",) + FIELDS + ("state",)
 
 
@@ -691,11 +730,10 @@ class MapTab(tk.Frame):
         tk.Label(row, textvariable=self.info_var, font=FONT, bg=CARD, fg=TEXT, anchor="w",
                  justify="left").pack(side="left", padx=(16, 0), fill="x", expand=True)
         tk.Label(src, bg=CARD, fg=MUTED, font=FONT_S, justify="left", anchor="w", wraplength=1100,
-                 text="Forward and Reverse codes are scanned separately. A workflow command going "
-                      "“forward” gets the Forward pair; “reverse” or “backward” gets the Reverse pair. "
-                      "A card can belong to one node only. Within a node the same card may be reused "
-                      "for the opposite direction, but a direction's station and stop codes must be "
-                      "different cards.").pack(fill="x", pady=(10, 0))
+                 text="3-tag solution: the Station code is the same for both directions. The "
+                      "workflow's direction picks the stop code: “forward” gets the Forward stop; "
+                      "“reverse” or “backward” gets the Reverse stop. Every card can be used once: "
+                      "not on two nodes, and not twice within a node.").pack(fill="x", pady=(10, 0))
 
         # --- node grid card
         _, ginner = card(self, grid=dict(row=1, column=0, sticky="nsew", padx=(0, 12)))
@@ -1024,7 +1062,7 @@ class GenTab(tk.Frame):
                                      ("dir", "Direction", 80, "center"),
                                      ("station", "Station code   old → new", 230, "w"),
                                      ("stop", "Stop code   old → new", 230, "w"),
-                                     ("note", "Codes used", 110, "w")):
+                                     ("note", "Stop used", 110, "w")):
             self.tree.heading(key, text=text, anchor="w" if anchor == "w" else "center")
             self.tree.column(key, width=w, anchor=anchor, stretch=key in ("station", "stop"))
         self.tree.tag_configure("rev", background=ACCENT_SOFT)
@@ -1092,7 +1130,7 @@ class GenTab(tk.Frame):
             self.tree.insert("", "end", tags=("rev",) if r["used"] == "reverse" else (), values=(
                 r["workflow"], r["index"], r["command"], r["dest"], r["direction"],
                 f"{r['old_station']}  →  {r['new_station']}", f"{r['old_stop']}  →  {r['new_stop']}",
-                "Reverse codes" if r["used"] == "reverse" else "Forward codes"))
+                "Reverse stop" if r["used"] == "reverse" else "Forward stop"))
         if rep.ok:
             warn = f"  ({len(rep.warnings)} warning(s))" if rep.warnings else ""
             self.status_var.set(f"Ready: {rep.updated} command(s) will be updated.{warn}")
@@ -1216,6 +1254,7 @@ class App:
         self.ser = None
         self.reader = None
         self.device = None
+        self.model = DEFAULT_DEVICE
         self.events = queue.Queue()
         self._port_items = []
         self._note = ""
@@ -1270,6 +1309,11 @@ class App:
         row = tk.Frame(outer, bg=CARD)
         row.pack(fill="x", padx=16, pady=10)
         tk.Label(row, text="READER", font=FONT_S, fg=MUTED, bg=CARD).pack(side="left", padx=(0, 10))
+        self.device_var = tk.StringVar(value=DEFAULT_DEVICE)
+        self.device_box = ttk.Combobox(row, textvariable=self.device_var, state="readonly", width=14,
+                                       values=list(DEVICES))
+        self.device_box.pack(side="left", padx=(0, 8))
+        self.device_box.bind("<<ComboboxSelected>>", lambda e: self.update_conn_ui())
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(row, textvariable=self.port_var, state="readonly", width=34,
                                      postcommand=self.refresh_ports_now)
@@ -1324,10 +1368,12 @@ class App:
         if self.connected:
             self.conn_btn.set("Disconnect", "danger", True)
             self.port_box.configure(state="disabled")
-            self.conn_pill.set(f"● Connected  {self.device}  {BAUD} baud", "ok")
+            self.device_box.configure(state="disabled")
+            self.conn_pill.set(f"● Connected  {self.model}  {self.device}  {DEVICES[self.model]['baud']} baud", "ok")
         else:
             self.conn_btn.set("Connect", "primary", bool(self.selected_device()))
             self.port_box.configure(state="readonly")
+            self.device_box.configure(state="readonly")
             if self._note:
                 self.conn_pill.set(self._note, "err")
             elif self._port_items:
@@ -1348,8 +1394,10 @@ class App:
         if not dev:
             return
         self._note = ""
+        model = self.device_var.get()
+        spec = DEVICES.get(model, DEVICES[DEFAULT_DEVICE])
         try:
-            ser = serial.Serial(dev, BAUD, bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
+            ser = serial.Serial(dev, spec["baud"], bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
                                 stopbits=serial.STOPBITS_ONE, timeout=0.2)
             ser.reset_input_buffer()
         except (serial.SerialException, OSError, ValueError) as e:
@@ -1361,9 +1409,9 @@ class App:
             self._note = f"Could not open {dev}"
             self.update_conn_ui()
             return
-        self.ser, self.device = ser, dev
+        self.ser, self.device, self.model = ser, dev, model
         self.events = queue.Queue()
-        self.reader = FrameReader(ser, self.events)
+        self.reader = FrameReader(ser, self.events, spec["framing"])
         self.reader.start()
         self.update_conn_ui()
 
